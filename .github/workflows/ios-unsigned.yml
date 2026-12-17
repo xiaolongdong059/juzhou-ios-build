@@ -1,0 +1,72 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Env check
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+
+      - name: Pub get
+        run: flutter pub get
+
+      - name: Build iOS (unsigned)
+        run: |
+          set -o pipefail
+          flutter build ios --release --no-codesign 2>&1 | tee /tmp/build.log
+          APP=$(find build -maxdepth 4 -name Runner.app -type d | head -1)
+          [ -n "$APP" ] || { echo "::error::no Runner.app"; tail -40 /tmp/build.log; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          VER_LINE=$(grep -m1 '^version:' pubspec.yaml | sed 's/version:[[:space:]]*//' | tr -d '\r')
+          APP_VERSION="${VER_LINE%%+*}"
+          APP_BUILD="${VER_LINE##*+}"
+          [ "$APP_BUILD" = "$VER_LINE" ] && APP_BUILD=0
+          IPA_NAME="juzhou-unsigned-${APP_VERSION}-b${APP_BUILD}-ios$(date +%Y%m%d).ipa"
+          rm -rf /tmp/Payload && mkdir -p /tmp/Payload
+          cp -R "$APP" /tmp/Payload/
+          cd /tmp && zip -qry "$IPA_NAME" Payload
+          ls -lh "/tmp/$IPA_NAME"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          echo "IPA_PATH=/tmp/$IPA_NAME" >> "$GITHUB_ENV"
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ios-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" "$IPA_PATH" --title "iOS unsigned $TAG" --notes "juzhou unsigned ipa"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Cleanup old releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for t in $(gh release list --limit 30 --json tagName --jq '.[] | select(.tagName | startswith("ios-")) | .tagName' | tail -n +2); do
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
+          gh release list --limit 5
